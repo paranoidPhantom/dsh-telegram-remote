@@ -741,6 +741,125 @@ function replaySetup(mock: ReturnType<typeof fixture>) {
 }
 
 test(
+  "restored topic replays authoritative history under separate destination cursor",
+  deadlockGuard,
+  async () => {
+    const deliveryScope = "a".repeat(32);
+    const pushes: JsonValue[] = [];
+    const mock = await activeFixture(
+      async (method, payload) => {
+        if (method === "run.push") {
+          pushes.push(payload);
+          return { status: "delivered" };
+        }
+        return null;
+      },
+      (f) => {
+        replaySetup(f);
+        f.rows.set("console:source:s", { ownerEpoch: 17, seq: 2 });
+        f.rows.set("console:topic:s", {
+          chatId: 42,
+          threadId: 6,
+          deliveryScope,
+        });
+      },
+    );
+    try {
+      await mock.debugStatus();
+      assert.equal(pushes.length, 1);
+      assert.deepEqual(record(pushes[0]!).expectedDestination, {
+        chatId: 42,
+        threadId: 6,
+        deliveryScope,
+      });
+      assert.deepEqual(
+        mock.rows.get(`console:source:s:topic:${deliveryScope}`),
+        { ownerEpoch: 17, seq: 2 },
+      );
+      assert.deepEqual(mock.rows.get("console:source:s"), {
+        ownerEpoch: 17,
+        seq: 2,
+      });
+      await mock.supervisor.call("bridge.restoreHistory", {
+        actor: { ownerId: 42, chatId: 42, threadId: 6, privateChat: true },
+        id: "s",
+        deliveryScope,
+      });
+      assert.equal(
+        pushes.length,
+        1,
+        "repeated explicit restoration must resume cursor, not duplicate",
+      );
+      const nextScope = "b".repeat(32);
+      mock.rows.set("console:topic:s", {
+        chatId: 42,
+        threadId: 7,
+        deliveryScope: nextScope,
+      });
+      await mock.supervisor.call("bridge.restoreHistory", {
+        actor: { ownerId: 42, chatId: 42, threadId: 7, privateChat: true },
+        id: "s",
+        deliveryScope: nextScope,
+      });
+      assert.equal(pushes.length, 2);
+      assert.deepEqual(record(pushes[1]!).expectedDestination, {
+        chatId: 42,
+        threadId: 7,
+        deliveryScope: nextScope,
+      });
+      assert.deepEqual(mock.rows.get(`console:source:s:topic:${nextScope}`), {
+        ownerEpoch: 17,
+        seq: 2,
+      });
+    } finally {
+      await mock.cleanup();
+    }
+  },
+);
+
+test(
+  "replay does not acknowledge history to a destination changed during send",
+  deadlockGuard,
+  async () => {
+    const entered = deferred<void>(),
+      release = deferred<JsonValue>();
+    const scope = "c".repeat(32);
+    const mock = await activeFixture(
+      async (method) => {
+        if (method === "run.push") {
+          entered.resolve();
+          return release.promise;
+        }
+        return null;
+      },
+      (f) => {
+        replaySetup(f);
+        f.rows.set("console:topic:s", {
+          chatId: 42,
+          threadId: 6,
+          deliveryScope: scope,
+        });
+      },
+    );
+    try {
+      await entered.promise;
+      mock.rows.set("console:topic:s", {
+        chatId: 42,
+        threadId: 7,
+        deliveryScope: "d".repeat(32),
+      });
+      release.resolve({ status: "delivered" });
+      await mock.debugStatus();
+      assert.equal(mock.rows.has(`console:source:s:topic:${scope}`), false);
+      assert.equal(mock.rows.has("console:source:s"), false);
+    } finally {
+      release.resolve({ status: "detached" });
+      await mock.cleanup();
+    }
+  },
+);
+
+test(
   "crash while replay is pending never advances the durable source cursor",
   deadlockGuard,
   async () => {

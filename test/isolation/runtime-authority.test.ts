@@ -191,6 +191,10 @@ function fixture(t: TestContext) {
       capture("sendChatAction", params);
       return true;
     },
+    createForumTopic: async (params) => {
+      capture("createForumTopic", params);
+      return { message_thread_id: 77 };
+    },
     editForumTopic: async (params) => {
       capture("editForumTopic", params);
       return true;
@@ -440,6 +444,111 @@ test(
     );
   },
 );
+
+for (const sourceThread of [0, 19]) {
+  for (const existing of [false, true]) {
+    test(
+      `session open from topic ${sourceThread} creates/pins card in destination (existing=${existing})`,
+      { timeout: 5000 },
+      async (t) => {
+        const f = fixture(t);
+        if (existing)
+          f.rows.set("console:topic:s", { chatId: ownerId, threadId: 77 });
+        else f.rows.delete("console:topic:s");
+        await f.initialize();
+        await f.dispatch({
+          update_id: 61,
+          message: {
+            message_id: 61,
+            from: { id: ownerId },
+            chat: { id: ownerId, type: "private" },
+            message_thread_id: sourceThread,
+            text: "/sessions",
+          },
+        });
+        const listing = f.apiCalls.find(
+          (c) => c.method === "sendMessage" && record(c.params).reply_markup,
+        );
+        assert.ok(listing);
+        const markup = z
+          .object({
+            reply_markup: z.object({
+              inline_keyboard: z.array(
+                z.array(
+                  z.object({
+                    callback_data: z.string().optional(),
+                    text: z.string(),
+                  }),
+                ),
+              ),
+            }),
+          })
+          .parse(listing.params);
+        const button = markup.reply_markup.inline_keyboard
+          .flat()
+          .find((b) => b.text.includes("Host session"));
+        assert.ok(button?.callback_data);
+        await f.dispatch({
+          update_id: 62,
+          callback_query: {
+            id: "open",
+            from: { id: ownerId },
+            data: button.callback_data,
+            message: {
+              message_id: 101,
+              chat: { id: ownerId, type: "private" },
+              message_thread_id: sourceThread,
+            },
+          },
+        });
+        const mapping = record(f.rows.get("console:topic:s") ?? null);
+        assert.equal(mapping.threadId, 77);
+        assert.equal(typeof mapping.cardId, "number");
+        assert.ok(
+          f.apiCalls.some(
+            (c) =>
+              c.method === "pinChatMessage" &&
+              record(c.params).message_id === mapping.cardId,
+          ),
+        );
+        assert.ok(
+          f.apiCalls.some(
+            (c) =>
+              c.method === "sendMessage" &&
+              record(c.params).message_thread_id === 77,
+          ),
+        );
+        assert.ok(
+          f.apiCalls.some(
+            (c) =>
+              c.method === "editMessageText" &&
+              JSON.stringify(c.params).includes("https://t.me/fixture_bot/77"),
+          ),
+        );
+        const details = f.requests.find((r) => r.method === "bridge.details");
+        assert.ok(details);
+        assert.equal(
+          record(record(details.payload).actor ?? null).threadId,
+          77,
+        );
+        assert.equal(record(details.payload).operationId, undefined);
+        assert.deepEqual(f.errors, []);
+        // Ambient source authority is restored for subsequent real input.
+        await f.dispatch({
+          update_id: 63,
+          message: {
+            message_id: 63,
+            from: { id: ownerId },
+            chat: { id: ownerId, type: "private" },
+            message_thread_id: 77,
+            text: "hello",
+          },
+        });
+        assert.ok(f.bridgeCalls.some((c) => c.method === "prompt"));
+      },
+    );
+  }
+}
 
 test("startup refreshes owner command menus without blocking polling and locale changes refresh them", async (t) => {
   const f = fixture(t);

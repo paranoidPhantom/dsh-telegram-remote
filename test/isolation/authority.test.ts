@@ -54,14 +54,28 @@ function fixture() {
     approvals: new ApprovalRegistry(),
     resources: new ResourceRegistry(),
   };
-  const authority = new HostAuthority(options);
+  const restores: [string, string][] = [];
+  const authority = new HostAuthority({
+    ...options,
+    restoreHistory: async (id, scope) => {
+      restores.push([id, scope]);
+    },
+  });
   const actor = { ownerId: 7, chatId: 7, threadId: 9, privateChat: true };
   const invoke = (name: string, payload: JsonValue) => {
     const handler = authority.handlers()[name];
     assert.ok(handler);
     return handler(payload, new AbortController().signal);
   };
-  return { authority, options, actor, invoke, rows, calls: () => calls };
+  return {
+    authority,
+    options,
+    actor,
+    invoke,
+    rows,
+    restores,
+    calls: () => calls,
+  };
 }
 
 test("authority fences forged epoch, actor and topic before bridge mutation", async () => {
@@ -84,6 +98,37 @@ test("authority fences forged epoch, actor and topic before bridge mutation", as
     await assert.rejects(f.invoke("bridge.stop", payload));
   assert.equal(f.calls(), 0);
 });
+test("history restoration is read-only and bound to current destination scope", async () => {
+  const f = fixture();
+  const deliveryScope = "a".repeat(32);
+  f.rows.set("console:topic:s", { chatId: 7, threadId: 9, deliveryScope });
+  const payload = { ownerEpoch: 1, actor: f.actor, id: "s", deliveryScope };
+  assert.equal(await f.invoke("bridge.restoreHistory", payload), null);
+  assert.deepEqual(f.restores, [["s", deliveryScope]]);
+  for (const patch of [
+    { ownerEpoch: 0 },
+    { actor: { ...f.actor, threadId: 0 } },
+    { deliveryScope: "b".repeat(32) },
+    { deliveryScope: "../bad" },
+  ])
+    await assert.rejects(
+      f.invoke("bridge.restoreHistory", { ...payload, ...patch }),
+    );
+  for (const key of ["deleted", "topicClosed", "closed"]) {
+    const state: Record<string, JsonValue> = { [key]: true };
+    f.rows.set("console:topic:s", {
+      chatId: 7,
+      threadId: 9,
+      deliveryScope,
+      ...state,
+    });
+    await assert.rejects(f.invoke("bridge.restoreHistory", payload));
+  }
+  assert.equal(f.restores.length, 1);
+  f.authority.close();
+  await assert.rejects(f.invoke("bridge.restoreHistory", payload));
+});
+
 test("create is confirmed and journaled, recovered running create stays uncertain", async () => {
   const f = fixture();
   const p = {

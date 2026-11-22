@@ -313,6 +313,19 @@ export function createHostPort(options: HostPortOptions) {
           ).catch(() => {});
       }
     },
+    async restoreHistory(id, deliveryScope) {
+      await peer.request(
+        "bridge.restoreHistory",
+        decodeJson(
+          encodeJson({
+            ...context(),
+            id,
+            deliveryScope,
+          }),
+        ),
+        { ...(signal ? { signal } : {}), timeoutMs: 300_000 },
+      );
+    },
     async prompt(id, text, requestId) {
       return call("prompt", { id, text, requestId }, true);
     },

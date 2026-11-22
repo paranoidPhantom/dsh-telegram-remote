@@ -75,11 +75,36 @@ b_2 &= 3
   assert.ok(parts.every((p) => Buffer.byteLength(p.markdown) <= 256));
 });
 test("math source is opaque to Markdown but cannot inject raw HTML", () => {
-  const source = String.raw`\(x_1 + \text{![x](tg://user?id=1)} < y & z\)`;
-  assert.equal(rich(source), "` " + source + " `");
+  const source = String.raw`\(x_1 + \text{<button>![x](tg://user?id=1)</button>}\)`;
+  assert.equal(
+    rich(source),
+    String.raw`$x_1 + \text{\lt button\gt ![x](tg://user?id=1)\lt /button\gt }$`,
+  );
   assert.equal(
     rich(String.raw`$x_1 + \frac{1}{2}$`),
     String.raw`$x_1 + \frac{1}{2}$`,
+  );
+});
+test("fraction with comparison stays math in reported Russian list item", () => {
+  const source = String.raw`3. При \(\xi=6\):
+\[
+\frac{6^2}{9}=4>1.
+\]
+Ни одно значение \(\eta\) не подходит.
+\]`;
+  assert.equal(
+    rich(source),
+    String.raw`3. При $\xi=6$:
+$$
+\frac{6^2}{9}=4\gt 1.
+$$
+Ни одно значение $\eta$ не подходит.
+\]`,
+  );
+  assert.equal(rich(String.raw`\(0<x>1\)`), String.raw`$0\lt x\gt 1$`);
+  assert.equal(
+    rich(String.raw`\(\left<x,y\right>\)`),
+    String.raw`$\left\lt x,y\right\gt $`,
   );
 });
 test("delimiter collisions stay inert and raw alignment ampersands survive", () => {

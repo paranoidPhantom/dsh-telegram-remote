@@ -233,11 +233,16 @@ export async function apply<Handle>(
     id: string,
     view: RunView & { turn: number },
     replay = false,
+    expectedDestination?: {
+      chatId: number;
+      threadId: number;
+      deliveryScope?: string;
+    },
   ) => {
     // This is an explicitly mapped semantic DTO; JSON.stringify removes its
     // optional fields before strict bounded validation (never arbitrary Host objects).
     const payload = decodeJson(
-      JSON.stringify({ sessionId: id, view, replay }),
+      JSON.stringify({ sessionId: id, view, replay, expectedDestination }),
       10 * 1024 * 1024,
     );
     const text = encodeJson(payload, 10 * 1024 * 1024),
@@ -303,7 +308,13 @@ export async function apply<Handle>(
   const deliveryBarriers = new Map<string, Promise<void>>();
   const replayWatermarks = new Map<
     string,
-    { peer: RpcPeer; turn: number; outputs: Set<string>; final: boolean }
+    {
+      peer: RpcPeer;
+      turn: number;
+      outputs: Set<string>;
+      final: boolean;
+      destination: { chatId: number; threadId: number; deliveryScope?: string };
+    }
   >();
   const scheduler = createStreamScheduler<string, RunView & { turn: number }>({
     deliver: async (id, view) => {
@@ -324,7 +335,7 @@ export async function apply<Handle>(
       )
         return;
       if (view.final && !watermark.final) return;
-      await sendView(peer, id, view);
+      await sendView(peer, id, view, false, watermark.destination);
     },
     onError: report,
   });
@@ -479,6 +490,7 @@ export async function apply<Handle>(
       "bridge.prompt",
       "bridge.steerQueued",
       "bridge.stop",
+      "bridge.restoreHistory",
       "credentials.read",
       "resources.read",
       "resources.release",
@@ -693,8 +705,47 @@ export async function apply<Handle>(
         )
           return;
         const epoch = ownerEpoch;
+        const destination = object(
+          (await store.get(`console:topic:${id}`)) ?? null,
+        );
+        if (
+          destination.chatId !== ownerId ||
+          destination.deleted === true ||
+          destination.closed === true ||
+          destination.topicClosed === true
+        )
+          return;
+        const scope = destination.deliveryScope;
+        if (
+          scope !== undefined &&
+          (typeof scope !== "string" || !/^[a-f0-9]{32}$/.test(scope))
+        )
+          throw new ProtocolError("AUTHORITY_DENIED", "Invalid delivery scope");
+        const cursorKey = scope
+          ? `console:source:${id}:topic:${scope}`
+          : `console:source:${id}`;
+        const currentDestination = async (): Promise<boolean> => {
+          if (readyPeer !== peer || epoch !== ownerEpoch || signal.aborted)
+            return false;
+          const current = object(
+            (await store.get(`console:topic:${id}`)) ?? null,
+          );
+          return (
+            readyPeer === peer &&
+            epoch === ownerEpoch &&
+            !signal.aborted &&
+            current.chatId === destination.chatId &&
+            current.threadId === destination.threadId &&
+            current.deliveryScope === scope &&
+            current.deleted !== true &&
+            current.closed !== true &&
+            current.topicClosed !== true
+          );
+        };
+        // Never let an old topic's progress watermark bypass this new replay.
+        replayWatermarks.delete(id);
         const saved = await replayStep("read-cursor", () =>
-          store.get(`console:source:${id}`),
+          store.get(cursorKey),
         );
         const cursor =
           saved &&
@@ -751,8 +802,7 @@ export async function apply<Handle>(
               !["assistant/message", "turn/end"].includes(event.type)
             )
               continue;
-            if (readyPeer !== peer || epoch !== ownerEpoch || signal.aborted)
-              return;
+            if (!(await currentDestination())) return;
             let acknowledgement: "delivered" | "detached" | "warning";
             try {
               const view = semanticRunView({
@@ -767,7 +817,12 @@ export async function apply<Handle>(
               });
               acknowledgement = await replayStep(
                 "send-view",
-                () => sendView(peer, id, view, true),
+                () =>
+                  sendView(peer, id, view, true, {
+                    chatId: integer(destination.chatId, "chatId"),
+                    threadId: integer(destination.threadId, "threadId"),
+                    ...(scope ? { deliveryScope: scope as string } : {}),
+                  }),
                 seq,
               );
             } catch (error) {
@@ -787,10 +842,11 @@ export async function apply<Handle>(
             if (readyPeer !== peer || epoch !== ownerEpoch || signal.aborted)
               return;
             if (cursorBlocked) continue;
+            if (!(await currentDestination())) return;
             await replayStep(
               "write-cursor",
               () =>
-                store.set(`console:source:${id}`, {
+                store.set(cursorKey, {
                   ownerEpoch: epoch,
                   seq,
                 }),
@@ -801,13 +857,19 @@ export async function apply<Handle>(
             !cursorBlocked &&
             readyPeer === peer &&
             epoch === ownerEpoch &&
-            !signal.aborted
+            !signal.aborted &&
+            (await currentDestination())
           ) {
             replayWatermarks.set(id, {
               peer,
               turn: state.turn,
               outputs: new Set(state.outputs.map((output) => output.id)),
               final: state.final,
+              destination: {
+                chatId: integer(destination.chatId, "chatId"),
+                threadId: integer(destination.threadId, "threadId"),
+                ...(scope ? { deliveryScope: scope as string } : {}),
+              },
             });
           }
         } finally {
@@ -1022,6 +1084,26 @@ export async function apply<Handle>(
               approvals,
               questions,
               resources,
+              restoreHistory: async (id, deliveryScope) => {
+                if (
+                  readyPeer !== peer ||
+                  signal.aborted ||
+                  generation !== launchGeneration
+                )
+                  throw new ProtocolError(
+                    "AUTHORITY_DENIED",
+                    "History replay unavailable",
+                  );
+                const mapping = object(
+                  (await store.get(`console:topic:${id}`)) ?? null,
+                );
+                if (mapping.deliveryScope !== deliveryScope)
+                  throw new ProtocolError(
+                    "AUTHORITY_DENIED",
+                    "History destination changed",
+                  );
+                await catchUp(id, peer);
+              },
             });
             let startupPhase: "initialize" | "replay" = "initialize";
             void lifecycle.launch(

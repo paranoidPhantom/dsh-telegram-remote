@@ -586,6 +586,164 @@ test("deleted Telegram topic is recreated only on explicit opening", async (t) =
   assert.notEqual(required(await f.console.getTopic("s1")).threadId, old);
 });
 
+test("opening/reopening unchanged topic validates ID and accepts not-modified", async (t) => {
+  const f = fixture();
+  t.after(() => f.console.close());
+  const thread = await f.open();
+  const mapping = required(await f.console.mapping("s1"));
+  await f.console.save("s1", { ...mapping, topicClosed: true });
+  const original = f.console.api.call.bind(f.console.api);
+  f.console.api.call = async (method, params) => {
+    if (method === "editForumTopic")
+      throw new Error("editForumTopic: Bad Request: TOPIC_NOT_MODIFIED");
+    return original(method, params);
+  };
+  const before = f.calls.length;
+  await f.console.handleUpdate(f.message("/sessions"));
+  await f.console.handleUpdate(f.callback(f.token(f.lastSend(), "First")));
+  assert.equal((await f.console.mapping("s1"))?.topicClosed, false);
+  assert.equal((await f.console.mapping("s1"))?.threadId, thread);
+  assert.equal(
+    f.calls.slice(before).filter((c) => c.method === "reopenForumTopic").length,
+    1,
+  );
+  assert.ok(
+    !f.calls
+      .slice(before)
+      .some((c) => c.method === "sendMessage" && c.params.text?.includes("⚠")),
+  );
+  assert.equal(
+    f.calls.filter((c) => c.method === "createForumTopic").length,
+    1,
+  );
+  // Opening the already-open topic likewise accepts the validation response.
+  await f.console.open("s1", { chatId: OWNER, threadId: 0 });
+});
+
+for (const failure of [
+  "reopen",
+  "rename",
+  "unchanged-title",
+  "card",
+] as const) {
+  test(`native deleted topic recovers on explicit Open when ${failure} rejects old ID`, async (t) => {
+    const f = fixture();
+    t.after(() => f.console.close());
+    const oldThread = await f.open();
+    const old = required(await f.console.mapping("s1"));
+    await f.console.save("s1", {
+      ...old,
+      ...(failure === "reopen" ? { topicClosed: true } : {}),
+      ...(failure === "rename" ? { topicTitle: "Old title" } : {}),
+    });
+    const original = f.console.api.call.bind(f.console.api);
+    f.console.api.call = async (method, params) => {
+      if (
+        (failure === "reopen" &&
+          method === "reopenForumTopic" &&
+          params?.message_thread_id === oldThread) ||
+        ((failure === "rename" || failure === "unchanged-title") &&
+          method === "editForumTopic" &&
+          params?.message_thread_id === oldThread) ||
+        (failure === "card" &&
+          method === "editMessageText" &&
+          params?.message_id === old.cardId)
+      )
+        throw new Error(`${method}: Bad Request: TOPIC_ID_INVALID`);
+      return original(method, params);
+    };
+    // Listing by itself never recreates a topic.
+    await f.console.handleUpdate(f.message("/sessions"));
+    assert.equal(
+      f.calls.filter((c) => c.method === "createForumTopic").length,
+      1,
+    );
+    await f.console.handleUpdate(f.callback(f.token(f.lastSend(), "First")));
+    const fresh = required(await f.console.mapping("s1"));
+    assert.notEqual(fresh.threadId, oldThread);
+    assert.notEqual(fresh.cardId, old.cardId);
+    assert.equal(fresh.deleted, undefined);
+    assert.equal(fresh.topicClosed, undefined);
+    assert.equal(
+      f.calls.filter((c) => c.method === "createForumTopic").length,
+      2,
+    );
+    assert.ok(
+      f.calls.some(
+        (c) =>
+          c.method === "pinChatMessage" && c.params.message_id === fresh.cardId,
+      ),
+    );
+    assert.ok(!f.bridgeCalls.some((c) => c[0] === "stop"));
+  });
+}
+
+test(
+  "replacement topics restore history outside session queue and can resume safely",
+  { timeout: 3000 },
+  async (t) => {
+    const f = fixture();
+    t.after(() => f.console.close());
+    await f.open();
+    const old = required(await f.console.mapping("s1"));
+    await f.console.save("s1", { ...old, deleted: true });
+    const scopes: string[] = [];
+    f.bridge.restoreHistory = async (id, scope) => {
+      scopes.push(scope);
+      // If Open held its queue this would deadlock. Exercise actual delivery.
+      await f.console.onRun(
+        id,
+        {
+          turn: 1,
+          outputs: [{ id: "past", text: "Restored historical answer" }],
+          final: true,
+        },
+        { replay: true },
+      );
+    };
+    const fresh = required(
+      await f.console.open("s1", { chatId: OWNER, threadId: 0 }),
+    );
+    assert.match(fresh.deliveryScope!, /^[a-f0-9]{32}$/);
+    assert.equal(scopes.length, 1);
+    assert.ok(
+      f.calls.some(
+        (c) =>
+          c.params.text === "Restored historical answer" &&
+          c.params.message_thread_id === fresh.threadId,
+      ),
+    );
+    await f.console.open("s1", { chatId: OWNER, threadId: 0 });
+    assert.deepEqual(scopes, [fresh.deliveryScope, fresh.deliveryScope]);
+    assert.equal(
+      f.calls.filter((c) => c.params.text === "Restored historical answer")
+        .length,
+      1,
+    );
+  },
+);
+
+test("changed topic titles still rename and failed renames are not swallowed", async (t) => {
+  const f = fixture();
+  t.after(() => f.console.close());
+  await f.open();
+  const mapping = required(await f.console.mapping("s1"));
+  await f.console.save("s1", { ...mapping, topicTitle: "Old title" });
+  const original = f.console.api.call.bind(f.console.api);
+  f.console.api.call = async (method, params) => {
+    if (method === "editForumTopic") throw new Error("network disconnected");
+    return original(method, params);
+  };
+  await assert.rejects(
+    f.console.open("s1", { chatId: OWNER, threadId: 0 }),
+    /network disconnected/,
+  );
+  assert.equal((await f.console.mapping("s1"))?.topicTitle, "Old title");
+  f.console.api.call = original;
+  await f.console.open("s1", { chatId: OWNER, threadId: 0 });
+  assert.equal((await f.console.mapping("s1"))?.topicTitle, "First");
+});
+
 test("compact card and /status omit raw counters, duplicate model, directory and Refresh", async (t) => {
   const f = fixture();
   t.after(() => f.console.close());

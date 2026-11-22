@@ -10,8 +10,8 @@ Control DeepSeek Harness from a private Telegram bot, built around **Telegram th
 
 ## Features
 
-- **Session topics:** open existing DSH sessions on demand or create one through Telegram’s native **New Topic** action.
-- **Native streaming:** draft replies, Telegram’s Stop button, live tool previews, and best-effort typing indicators. Completed messages and stopped partial answers stay in the chat. Markdown replies use Telegram Rich Messages for native headings, lists, tables, quotes, code and formulas.
+- **Session topics:** open existing DSH sessions from any topic, with pinned session cards, or create one through Telegram’s native **New Topic** action. Explicitly reopening a manually deleted topic creates a replacement and restores available assistant answers, tool logs and checklist state from DSH history—without rerunning prompts. Telegram-only media, user-message bubbles and pending approvals/questions are not reconstructed; incomplete history or uncertain deliveries can leave gaps.
+- **Native streaming:** draft replies, Telegram’s Stop button, live tool previews, and best-effort typing indicators. Completed messages and stopped partial answers stay in the chat. Markdown replies use Telegram Rich Messages for native headings, lists, tables, quotes, code and formulas. LaTeX `\(...\)` / `\[...\]` delimiters, multiline expressions and comparisons are normalized for Telegram; `\boxed{...}` keeps its contents without the box. Formula rendering still depends on the Telegram client.
 - **Model controls:** choose providers, models, and supported reasoning-effort levels in place, including the model’s default effort.
 - **Workspace selection:** choose an existing DSH workspace when creating a session.
 - **Pinned checklists:** the first todo list is pinned; later updates edit the same message across conversation turns.

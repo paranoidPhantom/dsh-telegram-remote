@@ -26,6 +26,7 @@ export interface HostAuthorityOptions {
   approvals: ApprovalRegistry;
   questions?: QuestionRegistry;
   resources: ResourceRegistry;
+  restoreHistory?(id: string, deliveryScope: string): Promise<void>;
 }
 interface Actor {
   ownerId: number;
@@ -132,6 +133,32 @@ export class HostAuthority {
         return run(p, signal);
       };
     };
+    add("bridge.restoreHistory", async (p, signal) => {
+      const actor = this.actor(p);
+      const id = string(p.id, "id");
+      const deliveryScope = string(p.deliveryScope, "deliveryScope");
+      if (!/^[a-f0-9]{32}$/.test(deliveryScope)) deny();
+      await this.bound(p, actor, id);
+      const mapping = object(
+        (await this.options.store.get(`console:topic:${id}`)) ?? null,
+      );
+      this.fence(p);
+      signal.throwIfAborted();
+      if (
+        mapping.deliveryScope !== deliveryScope ||
+        mapping.chatId !== actor.chatId ||
+        mapping.threadId !== actor.threadId ||
+        mapping.deleted === true ||
+        mapping.closed === true ||
+        mapping.topicClosed === true ||
+        !this.options.restoreHistory
+      )
+        deny();
+      await this.options.restoreHistory(id, deliveryScope);
+      this.fence(p);
+      signal.throwIfAborted();
+      return null;
+    });
     // Reverse resource transfer: bounded bytes only, never a child-chosen path.
     for (const action of ["begin", "chunk", "commit", "release"] as const)
       add(`uploads.${action}`, async (p, signal) => {

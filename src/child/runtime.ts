@@ -487,6 +487,28 @@ export class ChildRuntime {
         signal: this.controller.signal,
         getLocale: () => this.settings?.locale,
         toolNameRules: settings.toolNameRules,
+        runInTopic: (mapping, task) => {
+          const actor = this.scope.getStore();
+          if (
+            !actor ||
+            !actor.privateChat ||
+            actor.ownerId !== this.settings?.ownerId ||
+            actor.chatId !== actor.ownerId ||
+            mapping.chatId !== actor.ownerId
+          )
+            throw new Error("Topic actor unavailable");
+          return this.scope.run(
+            {
+              ownerId: actor.ownerId,
+              chatId: mapping.chatId,
+              threadId: mapping.threadId,
+              privateChat: true,
+              // Read-only scope: do not carry the source update's mutation ID.
+              operationId: "",
+            },
+            task,
+          );
+        },
         submitQuestion: async (id, answer) => {
           const actor = this.scope.getStore();
           if (!actor) throw new Error("Question actor unavailable");
@@ -830,6 +852,16 @@ export class ChildRuntime {
         sessionId: z.string(),
         view: runSchema,
         replay: z.boolean().optional(),
+        expectedDestination: z
+          .object({
+            chatId: z.number().int(),
+            threadId: z.number().int(),
+            deliveryScope: z
+              .string()
+              .regex(/^[a-f0-9]{32}$/)
+              .optional(),
+          })
+          .optional(),
       })
       .parse(payload);
     const surface = this.requireSurface();
@@ -840,7 +872,7 @@ export class ChildRuntime {
     const deliveryStatus = await surface.delivery.onRun(
       value.sessionId,
       value.view,
-      { replay: value.replay },
+      { replay: value.replay, expectedDestination: value.expectedDestination },
     );
     this.controller.signal.throwIfAborted();
     if (surface.closed) throw new Error("Child surface closed during delivery");

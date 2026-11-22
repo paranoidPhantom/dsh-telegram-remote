@@ -111,7 +111,7 @@ export const unsupportedDraft = (error: unknown): boolean =>
     message(error, "empty"),
   );
 export const missingTopic = (error: unknown): boolean =>
-  /(?:message thread|topic).*(?:not found|deleted)|TOPIC_DELETED/i.test(
+  /(?:message thread|topic).*(?:not found|deleted)|\b(?:TOPIC_DELETED|TOPIC_ID_INVALID|MESSAGE_THREAD_INVALID)\b/i.test(
     message(error, "string"),
   );
 export const missingMessage = (error: unknown): boolean =>

@@ -99,12 +99,18 @@ function mathAt(
  * grouping. Tokenize TeX controls to avoid touching \\\\boxed or \\boxedName. */
 function compatibleLatex(source: string): string {
   return source.replace(
-    /\\(?:[a-zA-Z]+|[^\r\n])/g,
+    /\\(?:[a-zA-Z]+|\r?\n|[^\r\n])|[<>]/g,
     (command, offset: number) =>
-      command === "\\boxed" &&
-      /^\s*\{/.test(source.slice(offset + command.length))
-        ? ""
-        : command,
+      command === "\\\n" || command === "\\\r\n"
+        ? "\\ "
+        : command === "<"
+          ? "\\lt "
+          : command === ">"
+            ? "\\gt "
+            : command === "\\boxed" &&
+                /^\s*\{/.test(source.slice(offset + command.length))
+              ? ""
+              : command,
   );
 }
 type References = Map<string, string>;
@@ -128,7 +134,7 @@ function inline(
       const delimiter = math.display ? "$$" : "$";
       // A dollar/backtick/HTML collision could terminate native math early and
       // expose unchecked links/media. Preserve uncertain formulas as inert code.
-      if (math.body.includes("$") || /[`<>]/.test(math.body)) {
+      if (math.body.includes("$") || /`/.test(math.body)) {
         result += code(source.slice(index, math.end));
         index = math.end;
         continue;
@@ -405,10 +411,22 @@ export function richAnswerParts(input: unknown, max = 16000): RichAnswerPart[] {
         line.startsWith("$$", position)
       ) {
         let candidate = line;
+        const closer = line.startsWith("\\(", position)
+          ? "\\)"
+          : line.startsWith("\\[", position)
+            ? "\\]"
+            : "$$";
         for (let next = index + 1; next < lines.length; next++) {
           if (/^ {0,3}(?:`{3,}|~{3,})/.test(lines[next]!)) break;
+          // Gather once; rescanning every growing prefix exhausted the shared
+          // budget on valid derivations with many short source lines.
+          mathBudget.remaining -= lines[next]!.length;
+          if (mathBudget.remaining <= 0) break;
           candidate += lines[next]!;
-          if (mathAt(candidate, position, mathBudget)) {
+          if (
+            lines[next]!.includes(closer) &&
+            mathAt(candidate, position, mathBudget)
+          ) {
             line = candidate;
             index = next;
             break;

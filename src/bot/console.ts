@@ -92,6 +92,10 @@ export class TelegramConsole {
   readonly clearedMarkup = new Set<string>();
   closed: boolean;
   readonly abort: () => void;
+  readonly runInTopic: (
+    mapping: TopicBinding,
+    task: () => Promise<void>,
+  ) => Promise<void>;
   constructor({
     api,
     bridge,
@@ -102,6 +106,7 @@ export class TelegramConsole {
     toolNameRules = [],
     onDeliveryWarning,
     submitQuestion,
+    runInTopic = (_mapping, task) => task(),
   }: {
     api: TelegramApiPort;
     bridge: ConsoleBridge;
@@ -112,6 +117,10 @@ export class TelegramConsole {
     toolNameRules?: readonly ToolNameRule[];
     onDeliveryWarning?: import("./contracts.js").DeliveryPort["warning"];
     submitQuestion?(id: string, answer: QuestionAnswer): Promise<void>;
+    runInTopic?: (
+      mapping: TopicBinding,
+      task: () => Promise<void>,
+    ) => Promise<void>;
   }) {
     this.translate = createTranslator(getLocale);
     this.api = api;
@@ -120,6 +129,7 @@ export class TelegramConsole {
     this.ownerId = Number(ownerId);
     this.toolNameRules = toolNameRules;
     this.signal = signal;
+    this.runInTopic = runInTopic;
     this.closed = Boolean(signal?.aborted);
 
     // Children receive capability objects, not the routing/authorization facade.
@@ -547,13 +557,14 @@ export class TelegramConsole {
     id: SessionId,
     ctx: TopicContext,
   ): Promise<TopicBinding | undefined> {
-    return this.serial(id, async () => {
+    const result = await this.serial(id, async () => {
       const metadata = await this.bridge.metadata(id);
       if (!metadata) {
         await this.send(ctx, this.t("sessionGoneSessions"));
         return;
       }
       let mapping = await this.mapping(id);
+      const hadMapping = Boolean(mapping);
       const title = cut(metadata.title || id, 128);
       if (mapping && !mapping.deleted) {
         try {
@@ -564,33 +575,75 @@ export class TelegramConsole {
             });
             mapping.topicClosed = false;
           }
-          await this.api.call("editForumTopic", {
-            chat_id: mapping.chatId,
-            message_thread_id: mapping.threadId,
-            name: title,
-          });
+          // Explicit Open must validate the saved topic even if its title is
+          // unchanged: old message edits do not prove the topic still exists.
+          try {
+            await this.api.call("editForumTopic", {
+              chat_id: mapping.chatId,
+              message_thread_id: mapping.threadId,
+              name: title,
+            });
+          } catch (error) {
+            if (
+              !notModified(error) &&
+              !/\bTOPIC_NOT_MODIFIED\b/.test(errorMessage(error))
+            )
+              throw error;
+          }
         } catch (e) {
           if (!missingTopic(e)) throw e;
+          await this.save(id, { ...mapping, deleted: true });
           mapping = undefined;
         }
       }
-      if (!mapping || mapping.deleted) {
+      const createTopic = async (): Promise<TopicBinding> => {
         const topic = await this.api.call("createForumTopic", {
           chat_id: ctx.chatId,
           name: title,
         });
-        mapping = {
+        const fresh = {
           chatId: ctx.chatId,
           threadId: topicResult(topic),
           topicTitle: title,
+          ...(hadMapping
+            ? { deliveryScope: randomBytes(16).toString("hex") }
+            : {}),
         };
-        await this.save(id, mapping);
-      }
+        this.active.delete(id);
+        await this.save(id, fresh);
+        return fresh;
+      };
+      const reused = Boolean(mapping && !mapping.deleted);
+      if (!mapping || mapping.deleted) mapping = await createTopic();
       mapping.topicTitle = title;
       await this.save(id, mapping);
-      await this.card(id, mapping, metadata);
+      // The authenticated callback may originate in General/another topic.
+      // Card diagnostics use the destination binding, never mutation authority.
+      const showCard = (destination: TopicBinding) =>
+        this.runInTopic(destination, () =>
+          this.card(id, destination, metadata),
+        );
+      try {
+        await showCard(mapping);
+      } catch (error) {
+        // Native deletion may have no service update. When title is unchanged,
+        // card access is the first definitive evidence that the saved ID died.
+        // Recover only on explicit Open, once, never on ambiguous transport errors.
+        if (!reused || !missingTopic(error)) throw error;
+        await this.save(id, { ...mapping, deleted: true });
+        mapping = await createTopic();
+        await showCard(mapping);
+      }
       return mapping;
     });
+    // Host replay calls onRun(), which takes this same session queue. Never
+    // request history while holding it. Repeated opens resume through receipts.
+    if (result?.deliveryScope && this.bridge.restoreHistory) {
+      await this.runInTopic(result, async () => {
+        await this.bridge.restoreHistory!(id, result.deliveryScope!);
+      });
+    }
+    return result;
   }
 
   page(...args: Parameters<ConsolePicker["page"]>) {

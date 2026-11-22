@@ -32,6 +32,17 @@ const priorTurn = (candidate: TurnId, current: TurnId): boolean => {
     Number.isSafeInteger(before) && Number.isSafeInteger(now) && before < now
   );
 };
+// Replacement destinations get their own receipt plane. Ordinary mappings keep
+// byte-for-byte legacy keys; never sweep another destination's receipt history.
+function receiptPrefix(id: SessionId, mapping: TopicBinding): string {
+  const scope = mapping.deliveryScope;
+  if (scope === undefined) return `console:run:${id}:`;
+  if (!/^[a-f0-9]{32}$/.test(scope))
+    throw new TypeError("Invalid topic delivery scope");
+  return `console:run:${id}:topic:${scope}:`;
+}
+const destination = (id: SessionId, mapping: TopicBinding) =>
+  `${receiptPrefix(id, mapping)}@${mapping.chatId}:${mapping.threadId}`;
 // Telegram requires fallback text inside a custom-emoji entity.
 const EMPTY_MESSAGE_HTML =
   '<tg-emoji emoji-id="5294363352070367389">⏳</tg-emoji>';
@@ -103,6 +114,7 @@ export class RunDelivery {
   readonly todos: TodoDelivery;
   readonly pageFrames = new Map<string, string>();
   readonly activations = new Map<string, string>();
+  readonly activeDestinations = new Map<string, string>();
   readonly heartbeats = new Map<string, Promise<void>>();
   constructor(readonly console: DeliveryPort) {
     this.todos = new TodoDelivery(console);
@@ -119,6 +131,20 @@ export class RunDelivery {
             if (!run || this.console.closed) return;
             const mapping = await this.console.mapping(id);
             if (!mapping || mapping.deleted) return;
+            const activeDestination = this.activeDestinations.get(id);
+            if (
+              activeDestination !== undefined &&
+              activeDestination !== destination(id, mapping)
+            ) {
+              this.console.active.delete(id);
+              this.activeDestinations.delete(id);
+              return;
+            }
+            if (
+              mapping.deliveryScope !== undefined &&
+              activeDestination === undefined
+            )
+              return;
             await this.preview(
               mapping,
               {
@@ -128,7 +154,7 @@ export class RunDelivery {
                 threadId: mapping.threadId,
                 ...runReceipt(
                   await this.console.store.get(
-                    `console:run:${id}:${run.view.turn}`,
+                    `${receiptPrefix(id, mapping)}${run.view.turn}`,
                   ),
                 ),
               },
@@ -603,7 +629,7 @@ export class RunDelivery {
   async onRun(
     id: SessionId,
     view: RunView,
-    options: { replay?: boolean } = {},
+    options: { replay?: boolean; expectedDestination?: TopicBinding } = {},
   ) {
     if (this.console.closed) return;
     if (view.turn == null)
@@ -614,18 +640,47 @@ export class RunDelivery {
     return this.console.serial(id, async () => {
       let mapping = await this.console.mapping(id);
       if (!mapping || mapping.deleted || this.console.closed) return;
+      if (
+        options.expectedDestination &&
+        (options.expectedDestination.chatId !== mapping.chatId ||
+          options.expectedDestination.threadId !== mapping.threadId ||
+          options.expectedDestination.deliveryScope !== mapping.deliveryScope)
+      )
+        return "detached" as const;
       await this.cosmetic(() => this.todos.onRun(id, mapping!, view));
       // The checklist receipt is stored on the mapping; retain it in subsequent
       // lifecycle saves, without making checklist failures gate normal output.
       mapping = await this.console.mapping(id);
       if (!mapping || mapping.deleted || this.console.closed) return;
-      const key = `console:run:${id}:${view.turn}`;
+      const currentDestination = destination(id, mapping);
+      const activeDestination = this.activeDestinations.get(id);
+      // Retire only in-memory live state when the destination changed. Persisted
+      // old-topic receipts remain immutable evidence, not cleanup candidates.
+      if (
+        activeDestination !== currentDestination &&
+        (activeDestination !== undefined || mapping.deliveryScope !== undefined)
+      ) {
+        this.console.active.delete(id);
+      }
+      this.activeDestinations.set(id, currentDestination);
+      const prefix = receiptPrefix(id, mapping);
+      const key = `${prefix}${view.turn}`;
       const stored = await this.console.store.get(key);
       let existing;
       try {
         existing = historicalReceipt(stored);
       } catch {
         // Keep malformed evidence untouched. A later turn must not be held by it.
+        this.warn("DELIVERY_INVALID", "deliver-view");
+        return "warning" as const;
+      }
+      if (
+        existing &&
+        ((existing.chatId !== undefined &&
+          existing.chatId !== mapping.chatId) ||
+          (existing.threadId !== undefined &&
+            existing.threadId !== mapping.threadId))
+      ) {
         this.warn("DELIVERY_INVALID", "deliver-view");
         return "warning" as const;
       }
@@ -649,7 +704,7 @@ export class RunDelivery {
         !previous
       ) {
         const priorStored = await this.console.store.get(
-          `console:run:${id}:${mapping.activeTurn}`,
+          `${prefix}${mapping.activeTurn}`,
         );
         let prior;
         try {
@@ -658,20 +713,27 @@ export class RunDelivery {
           this.warn("DELIVERY_INVALID", "deliver-view");
         }
         if (prior && !prior.final)
-          await this.console.store.set(
-            `console:run:${id}:${mapping.activeTurn}`,
-            { ...prior, superseded: true },
-          );
+          await this.console.store.set(`${prefix}${mapping.activeTurn}`, {
+            ...prior,
+            superseded: true,
+          });
       }
       const retired: (number | undefined)[] = [];
       if (!delivery) {
         // One migration sweep per topic activation; later turns only retire the
         // current owner. Never rescan all historical runs on every new turn.
-        const activation = `${mapping.chatId}:${mapping.threadId || 0}`;
+        const activation = currentDestination;
         if (this.activations.get(id) !== activation) {
           for (const [oldKey, stored] of await this.console.store.entries()) {
-            if (!oldKey.startsWith(`console:run:${id}:`)) continue;
-            const turn = oldKey.slice(`console:run:${id}:`.length);
+            if (!oldKey.startsWith(prefix)) continue;
+            const turn = oldKey.slice(prefix.length);
+            // Legacy prefix contains the newer scoped namespace too. Never
+            // interpret its keys as opaque old turns or clear their buttons.
+            if (
+              mapping.deliveryScope === undefined &&
+              /^topic:[a-f0-9]{32}:/.test(turn)
+            )
+              continue;
             if (String(view.turn) === turn) continue;
             const isPrior = priorTurn(turn, view.turn);
             // Numeric current/future rows belong to replay, not migration. Old
@@ -684,7 +746,12 @@ export class RunDelivery {
               this.warn("DELIVERY_INVALID", "deliver-view");
               continue;
             }
-            if (!old) continue;
+            if (
+              !old ||
+              (old.chatId !== undefined && old.chatId !== mapping.chatId) ||
+              (old.threadId !== undefined && old.threadId !== mapping.threadId)
+            )
+              continue;
             retired.push(
               old.messageId,
               ...(old.logMessageIds || []),
@@ -699,7 +766,7 @@ export class RunDelivery {
           }
           this.activations.set(id, activation);
         } else if (previous && priorTurn(previous.view.turn, view.turn)) {
-          const priorKey = `console:run:${id}:${previous.view.turn}`;
+          const priorKey = `${prefix}${previous.view.turn}`;
           const priorStored = await this.console.store.get(priorKey);
           let prior;
           try {

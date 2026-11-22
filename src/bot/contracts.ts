@@ -13,6 +13,8 @@ export interface TopicContext {
   threadId: number;
 }
 export interface TopicBinding extends TopicContext {
+  /** Independent delivery/cursor plane for replacement Telegram destinations. */
+  deliveryScope?: string;
   todoReceipt?: {
     chatId: number;
     threadId: number;
@@ -249,6 +251,7 @@ export interface ConsoleBridge {
     file: ConsoleFile,
     requestId: string,
   ): Promise<string>;
+  restoreHistory?(id: SessionId, deliveryScope: string): Promise<void>;
   prompt(id: SessionId, text: string, requestId: string): Promise<unknown>;
   stop(id: SessionId): Promise<unknown>;
   details(id: SessionId): Promise<string>;
@@ -590,6 +593,9 @@ function isTopicBinding(value: unknown): value is TopicBinding {
     isNumber(value.threadId) &&
     optionalFields(value, ["cardId", "latestControlMessageId"], isNumber) &&
     optionalFields(value, ["topicTitle"], isString) &&
+    (value.deliveryScope === undefined ||
+      (typeof value.deliveryScope === "string" &&
+        /^[a-f0-9]{32}$/.test(value.deliveryScope))) &&
     optionalFields(value, ["topicClosed", "deleted", "closed"], isBoolean) &&
     optionalFields(value, ["activeTurn"], isTurn)
   );
